@@ -95,14 +95,87 @@
     (c/destroy-store! s)
     (t/is (= [1] @calls))))
 
+(t/deftest with-let-partial-init-still-cleans-up
+  (let [s (c/new-store)
+        cleaned (atom [])]
+    (c/with-store s
+      (c/begin-pass! s)
+      (t/is (thrown? Exception
+                     (c/with-let [a :opened
+                                  b (throw (Exception. "boom"))]
+                       [a b]
+                       (finally (swap! cleaned conj [a b]))))))
+    (c/destroy-store! s)
+    (t/is (= [[:opened nil]] @cleaned)
+          "cleanup still runs and sees initialized bindings plus nil for failed ones")))
+
+(t/deftest with-let-failed-first-init-skips-cleanup
+  (let [s (c/new-store)
+        cleaned (atom [])]
+    (c/with-store s
+      (c/begin-pass! s)
+      (t/is (thrown? Exception
+                     (c/with-let [a (throw (Exception. "boom"))]
+                       a
+                       (finally (swap! cleaned conj a))))))
+    (c/destroy-store! s)
+    (t/is (empty? @cleaned) "nothing initialized means no cleanup to run")))
+
+(t/deftest with-let-zero-bindings-runs-cleanup
+  (let [s (c/new-store)
+        cleaned (atom 0)]
+    (c/with-store s
+      (c/begin-pass! s)
+      (c/with-let []
+        :body
+        (finally (swap! cleaned inc))))
+    (c/destroy-store! s)
+    (t/is (= 1 @cleaned))))
+
 (t/deftest frame-hook-schedules-without-throwing
-  (let [calls (atom 0)]
-    (c/set-frame-hook! #(swap! calls inc))
-    (c/schedule-frame!)
+  (let [calls (atom 0)
+        owner ::frame-hook-test]
+    (try
+      (c/register-frame-hook! owner #(swap! calls inc))
+      (c/schedule-frame!)
+      (t/is (= 1 @calls))
+      (c/unregister-frame-hook! owner)
+      (c/schedule-frame!)
+      (t/is (= 1 @calls))
+      (finally
+        (c/unregister-frame-hook! owner)))))
+
+(t/deftest frame-hooks-are-owner-scoped
+  (let [a (atom 0)
+        b (atom 0)
+        oa ::owner-a
+        ob ::owner-b]
+    (try
+      (c/register-frame-hook! oa #(swap! a inc))
+      (c/register-frame-hook! ob #(swap! b inc))
+      (c/schedule-frame!)
+      (t/is (= [1 1] [@a @b]))
+      (c/unregister-frame-hook! oa)
+      (c/schedule-frame!)
+      (t/is (= [1 2] [@a @b]))
+      (finally
+        (c/unregister-frame-hook! oa)
+        (c/unregister-frame-hook! ob)))))
+
+(t/deftest track-deps-macro-works-in-helpers-and-checks-scope
+  (let [comp {:cache-atom (atom nil)}
+        a (atom 1)
+        calls (atom 0)
+        read-a (fn [] (c/track-deps @a) @a)]
+    (t/is (= 1 (c/track! comp 10 (do (swap! calls inc) (read-a)))))
     (t/is (= 1 @calls))
-    (c/set-frame-hook! nil)
-    (c/schedule-frame!)
-    (t/is (= 1 @calls))))
+    (t/is (= 1 (c/track! comp 10 (do (swap! calls inc) (read-a)))))
+    (t/is (= 1 @calls) "cache hit does not re-run body")
+    (reset! a 2)
+    (t/is (= 2 (c/track! comp 10 (do (swap! calls inc) (read-a)))))
+    (t/is (= 2 @calls) "track-deps from a helper invalidates the cache")
+    (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"outside a track"
+                            (c/track-deps @a)))))
 
 (t/deftest track-render-caches-while-tracked-value-unchanged
   (let [comp {:cache-atom (atom nil)}

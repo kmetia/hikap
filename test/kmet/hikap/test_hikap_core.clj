@@ -3,7 +3,8 @@
             [kmet.hikap.core :as engine]
             [kmet.hikap.alias :as alias]
             [kmet.hikap.test-support :as ts]
-            [kmet.hikap.component :as component]))
+            [kmet.hikap.component :as component]
+            [kmet.reakt.core :as reakt]))
 
 (def backend ts/backend)
 
@@ -188,6 +189,96 @@
     (t/is (or (some #(identical? c1 %) comps2) (some #(identical? c2 %) comps2)))))
 
 ;; ── derive / compute ────────────────────────────────────────────────────────
+
+(t/deftest keyed-host-tag-change-remounts
+  (let [b (ts/make-backend {:alt {:ctor (fn [props] (ts/make-comp :alt props))}})
+        kids (atom [])
+        k1 (engine/reconcile! b kids [:text {:key :k :text "a"}])
+        c1 (:c (first k1))]
+    (t/is (= :text (:kind c1)))
+    (let [k2 (engine/reconcile! b kids [:alt {:key :k :text "a"}])
+          c2 (:c (first k2))]
+      (t/is (not (identical? c1 c2)) "same props but different tag remounts")
+      (t/is (= :alt (:kind c2)))
+      (t/is (ts/disposed? c1)))))
+
+(t/deftest keyed-fn-change-swaps-body
+  ;; an explicit key keeps the keyed fn wrapper (with-let state survives)
+  ;; while its body fn is updated and the cached reaction invalidated.
+  (let [kids (atom [])
+        f1 (fn [_] [:text {:text "one"}])
+        f2 (fn [_] [:text {:text "two"}])
+        k1 (engine/reconcile! backend kids [f1 {:key :k}])
+        c1 (:c (first k1))]
+    (t/is (= ["TEXT:one"] (engine/render backend c1 40)))
+    (let [k2 (engine/reconcile! backend kids [f2 {:key :k}])
+          c2 (:c (first k2))]
+      (t/is (identical? c1 c2) "keyed fn keeps its wrapper")
+      (t/is (= ["TEXT:two"] (engine/render backend c2 40))
+            "the swapped body fn runs"))))
+
+(t/deftest keyed-alias-change-remounts
+  (alias/register! :test/first-alias (fn [_ _] [:text {:text "first"}]))
+  (alias/register! :test/second-alias (fn [_ _] [:text {:text "second"}]))
+  (let [kids (atom [])
+        k1 (engine/reconcile! backend kids [:test/first-alias {:key :k}])
+        c1 (:c (first k1))
+        k2 (engine/reconcile! backend kids [:test/second-alias {:key :k}])
+        c2 (:c (first k2))]
+    (t/is (not (identical? c1 c2)))
+    (t/is (= ["TEXT:second"] (engine/render backend c2 40)))))
+
+(t/deftest alias-reuse-keeps-the-cached-reaction
+  ;; Reusing an alias wrapper must not treat parse-alias's fresh alias/head
+  ;; fn as a body-fn swap: the registration resolves at call time, and an
+  ;; idle alias body should stay cached across reconciles.
+  (let [a (atom 1)
+        runs (atom 0)
+        kids (atom [])]
+    (alias/register! :test/cached-alias
+                     (fn [_ _]
+                       (swap! runs inc)
+                       [:text {:text (str "v" (reakt/tracked-deref a))}]))
+    (let [c1 (:c (first (engine/reconcile! backend kids [:test/cached-alias {}])))
+          _ (t/is (= ["TEXT:v1"] (engine/render backend c1 40)))
+          _ (t/is (= 1 @runs))
+          c2 (:c (first (engine/reconcile! backend kids [:test/cached-alias {}])))]
+      (t/is (identical? c1 c2))
+      (t/is (= ["TEXT:v1"] (engine/render backend c2 40)))
+      (t/is (= 1 @runs) "alias reuse kept its cached body"))))
+
+(t/deftest dispose-component-clears-its-own-ref
+  (let [r (engine/ref)
+        c (engine/compile-tree backend
+                               [(fn [_] [:text {:text "x"}]) {:ref r}])]
+    (t/is (some? @r))
+    (engine/dispose-component c)
+    (t/is (nil? @r))))
+
+(t/deftest dispose-tree-clears-refs-and-detaches-children
+  (let [root-ref (engine/ref)
+        child-ref (engine/ref)
+        c (engine/compile-tree backend
+                               [:box {:ref root-ref}
+                                [:text {:ref child-ref :text "x"}]])
+        child (first (ts/comp-children c))]
+    (t/is (some? @root-ref))
+    (t/is (some? @child-ref))
+    (t/is (some? child))
+    (engine/dispose-tree! backend c)
+    (t/is (nil? @root-ref) "root ref cleared on dispose")
+    (t/is (nil? @child-ref) "child ref cleared on dispose")
+    (t/is (ts/disposed? c))
+    (t/is (ts/disposed? child) "owned child disposed through the engine")
+    (t/is (empty? (ts/comp-children c)) "container children detached")))
+
+(t/deftest dispose-preserves-foreign-children
+  (let [foreign (ts/make-comp :foreign {:x 1})
+        c (engine/compile-tree backend [:box {} foreign])]
+    (t/is (= [foreign] (vec (ts/comp-children c))))
+    (engine/dispose-tree! backend c)
+    (t/is (false? (ts/disposed? foreign)))
+    (t/is (empty? (ts/comp-children c)))))
 
 (t/deftest compute-over-deps
   (let [a (atom 1)

@@ -449,6 +449,10 @@
    on every render pass with the same bound values. A top-level
    (finally ...) form is stolen as the cleanup — it runs once when the
    component is disposed (LIFO across nested with-lets), never per pass.
+   The cleanup is registered before the bindings run, and reads the stored
+   binding values at dispose time: if a later init throws, cleanup still
+   runs for the bindings initialized before it threw (uninitialized
+   bindings are nil); if no binding initialized, cleanup is skipped.
 
    Only valid inside a component body (the wrapper binds the store;
    elsewhere fetch-local throws loudly). State keys are per-expansion-site
@@ -466,42 +470,68 @@
         ;; One gensym per expansion site: stable across render passes (the
         ;; symbol is baked into the compiled fn), unique per with-let —
         ;; sibling bindings of the same name get separate state slots.
-        pairs (partition 2 bindings)
-        binding-sites (map (fn [[s _]] (gensym (str "with-let-" s "-")))
-                           pairs)
-        cleanup-site (gensym "with-let-cleanup-")]
-    `(let [~@(mapcat (fn [[s init] site]
-                       [s `(kmet.hikap.component/fetch-local '~site (fn [] ~init))])
-                     pairs binding-sites)]
-       ~@(when cleanup
-           [`(kmet.hikap.component/register-cleanup! '~cleanup-site
-                                                     (fn [] ~@(rest cleanup)))])
-       ~@body-forms)))
+        pairs (vec (partition 2 bindings))
+        binding-sites (mapv (fn [[s _]] (gensym (str "with-let-" s "-")))
+                            pairs)
+        cleanup-site (gensym "with-let-cleanup-")
+        binding-forms (vec (mapcat (fn [[s init] site]
+                                     [s `(kmet.hikap.component/fetch-local '~site (fn [] ~init))])
+                                   pairs binding-sites))]
+    (if-not cleanup
+      `(let [~@binding-forms]
+         ~@body-forms)
+      (let [store-sym (gensym "with-let-store-")
+            cleanup-sym (gensym "with-let-cleanup-fn-")
+            any-stored? (if (seq binding-sites)
+                          `(some #(contains? (:locals @~store-sym) %)
+                                 '~binding-sites)
+                          true)
+            cleanup-bindings (vec (mapcat
+                                   (fn [[s _] site]
+                                     [s `(get-in @~store-sym [:locals '~site])])
+                                   pairs binding-sites))]
+        `(let [~store-sym kmet.hikap.component/*store*
+               ~cleanup-sym (fn []
+                              (when ~any-stored?
+                                (let [~@cleanup-bindings]
+                                  ~@(rest cleanup))))]
+           (kmet.hikap.component/register-cleanup! '~cleanup-site ~cleanup-sym)
+           (let [~@binding-forms]
+             ~@body-forms))))))
 
 ;; ═════════════════════════════════════════════════════════════════
 ;; Frame scheduler hook — dependency changes schedule the render (tui.md §6)
 ;; ═════════════════════════════════════════════════════════════════
 
-;; kmet.tui.core installs #(tui-request-render tui) on start and clears it
-;; on stop; default nil keeps headless tests and library use pure. macros
-;; never requires core — core pushes the callback down.
-(defonce ^:private frame-hook (atom nil))
+;; Hosts register their frame scheduler under an owner token and
+;; unregister it on stop; multiple hosts coexist, and an empty registry keeps
+;; headless tests and library use pure. Macros never require core — core
+;; pushes callbacks down.
+(defonce ^:private frame-hooks (atom {}))
 
-(defn set-frame-hook!
-  "Install F as the frame scheduler (called when a reactive dep changes);
-   nil restores the no-op default. Called from tui start/stop."
-  [f]
-  (reset! frame-hook f)
+(defn register-frame-hook!
+  "Install F as OWNER's frame scheduler (called when a reactive dep changes).
+   OWNER is any stable value identifying the host — the TUI instance, a Tk
+   runtime keyword, a test token. Replaces OWNER's previous hook; call
+   unregister-frame-hook! with the same OWNER on stop. Returns nil."
+  [owner f]
+  (swap! frame-hooks assoc owner f)
+  nil)
+
+(defn unregister-frame-hook!
+  "Remove OWNER's frame scheduler. A no-op when OWNER has none."
+  [owner]
+  (swap! frame-hooks dissoc owner)
   nil)
 
 (defn schedule-frame!
   "Request a render because a reactive dependency changed. Runs inside a
   watch on the MUTATING thread — must never throw: a failure is logged to
-  stderr and swallowed, mirroring the render loop's crash policy.
-  Coalescing is the caller's job (tui-request-render sets an idempotent
-  flag the loop polls)."
+  stderr and swallowed, mirroring the render loop's crash policy. Calls
+  every registered host hook; coalescing is each host's job (for example,
+  tui-request-render sets an idempotent flag the loop polls)."
   []
-  (when-some [f @frame-hook]
+  (doseq [f (vals @frame-hooks)]
     (try
       (f)
       (catch Throwable e
@@ -513,12 +543,17 @@
 ;; Tracked-dependency declarations
 ;; ═══════════════════════════════════════════════════════════════════════════
 
-(defn track-deps
+(defmacro track-deps
   "Declare tracked dependencies inside a track! body: deref atoms whose
    changes must invalidate the render cache even though their values don't
    otherwise appear in the body (wrapper components whose output comes from
    cached children, e.g. a message component re-rendering its Box). Call
-   with @atom forms — the track! deref rewrite records them like any other
-   read. Returns nil."
-  [& _]
-  nil)
+   with @atom forms — the macro rewrites their derefs and records them like
+   any other read. Usable in a helper fn called by a track! body; throws
+   when called outside a tracking scope. Returns nil."
+  [& forms]
+  `(do
+     (when-not kmet.reakt.core/*tracking-scope*
+       (throw (ex-info "kmet.hikap.component/track-deps called outside a track! render body" {})))
+     ~@(map rewrite-derefs forms)
+     nil))

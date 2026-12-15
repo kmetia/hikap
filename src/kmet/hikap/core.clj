@@ -18,11 +18,14 @@
    when both are given), fallback match-kind (tag / fn value / record
    payload / string); unmatched previous children are disposed
    (children-first contract), matched ones are reused — identity survives
-   reorders by key, so stateful subtrees live across passes. =-equal input
-   to a re-run body (or to a container) takes the unchanged-subtree skip
-   instead of a re-parse/re-diff. Ownership rides the :dsl/meta stamp:
-   everything the DSL constructs carries it; foreign records never do and
-   are never disposed.
+   reorders by key, so stateful subtrees live across passes. A keyed host
+   tag or alias change remounts; a keyed fn component keeps its wrapper and
+   swaps its body fn. =-equal input to a re-run body (or to a container)
+   takes the unchanged-subtree skip instead of a re-parse/re-diff.
+   Ownership rides the :dsl/meta stamp: everything the DSL constructs
+   carries it; foreign records never do and are never disposed — container
+   teardown detaches children through the lens before the backend dispose,
+   disposing only owned descendants.
 
    A backend is a map:
      :name            keyword identifying the backend
@@ -182,11 +185,16 @@
 
 (defn- match-kind
   "The reconciliation match kind for a desired/previous item: an explicit
-   :key wins, scoped by KIND so a keyed element never matches across kinds
-   (keyed host ↔ fn ↔ alias remounts); without a key the head's own
-   FALLBACK identity is the match kind (tag / fn value / alias keyword)."
+   :key wins. A keyed host/alias element also keeps its head identity, so a
+   keyed tag change remounts; a keyed fn component keeps its wrapper (state
+   survives) and swaps its body fn. Without a key the head's own FALLBACK
+   identity is the match kind (tag / fn value / alias keyword)."
   [kind fallback key]
-  (if-some [k key] {::user-key k ::kind kind} fallback))
+  (if-some [k key]
+    (if (= kind ::fncomp)
+      [::key kind k]
+      [::key kind fallback k])
+    fallback))
 
 (defn- normalize-element
   "[TAG ...] → [spec props children]: an optional MAP right after the tag
@@ -487,6 +495,7 @@
                                              ;; element's children changes CTREE alone,
                                              ;; with equal props — must still re-derive
                                              ct (r/tracked-deref ctree)
+                                             f @f
                                              tree (if ct (f p ct) (f p))]
                                          ;; =-equal output keeps KIDS — the
                                          ;; unchanged-subtree skip. The items
@@ -529,20 +538,29 @@
               (deref rx)
               ((:render-items backend) @kids ctx))))))
 
+(declare dispose-owned! release-ref!)
+
 (defn dispose-component
   "Dispose a ComponentFn (idempotent): children first — their cleanups
    still see intact parent state — then the reaction (unwatches deps),
    then the store's cleanups LIFO, leaving nothing registered."
   [this]
   (let [backend (:backend this)
-        {:keys [kids rx store last-tree]} this]
+        {:keys [f props kids rx ctree store last-tree]} this]
+    (when-some [m (:dsl/meta this)]
+      (release-ref! this (:ref @m))
+      (swap! m assoc :ref nil))
     (doseq [it @kids :when (:owned it)]
-      ((:dispose! backend) (:c it)))
+      (dispose-owned! backend (:c it) (:ref it)))
+    (reset! kids [])
     (when-some [r @rx]
       (r/dispose! r))
-    ;; Release the retained previous tree even if something still holds
-    ;; the record (the children are disposed above).
+    (reset! f nil)
+    ;; Release the retained previous tree/children even if something still
+    ;; holds the record (the children are disposed above).
     (reset! last-tree nil)
+    (reset! ctree nil)
+    (reset! props {})
     (component/destroy-store! store)))
 
 (defn make-component-fn
@@ -552,7 +570,7 @@
   ([backend f] (make-component-fn backend f nil))
   ([backend f ctree]
    (map->ComponentFn {:backend backend
-                      :f f
+                      :f (atom f)
                       :props (atom {})
                       :kids (atom [])
                       :store (component/new-store)
@@ -590,12 +608,12 @@
         (if-some [a alias-kw]
           {:kind ::fncomp :mkey (match-kind ::alias a key) :key key :ref ref
            :c raw :item raw :owned true}
-          {:kind ::fncomp :mkey (match-kind ::fncomp (:f raw) key) :key key :ref ref
+          {:kind ::fncomp :mkey (match-kind ::fncomp @(:f raw) key) :key key :ref ref
            :c raw :item raw :owned true})
         {:kind ::host :mkey (match-kind ::host tag key) :key key :ref ref
          :c raw :item raw :owned true}))
     (instance? ComponentFn raw)
-    {:kind ::fncomp :mkey (:f raw) :c raw :item raw :owned true}
+    {:kind ::fncomp :mkey @(:f raw) :c raw :item raw :owned true}
     (record? raw)
     {:kind ::record :mkey raw :c raw :item raw :owned false}
     (and (some? (:component? backend)) ((:component? backend) raw))
@@ -617,6 +635,27 @@
   (when (and (some? handle) (identical? c (-ref-target handle)))
     (-fill-ref! handle nil)))
 
+(defn- dispose-owned!
+  "Dispose one DSL-owned component C: release its ref, detach a host
+   container's children through its lens so foreign spliced children are not
+   swept up by the backend's own dispose cascade (owned descendants are
+   disposed by that reconcile), clear the stamp, then dispose C itself.
+   ComponentFn wrappers recurse through dispose-component directly."
+  [backend c ref]
+  (bump! :disposals)
+  (let [m (:dsl/meta c)
+        meta (when m @m)
+        lens (when-some [tag (:tag meta)] (:lens (get (:tags backend) tag)))
+        ref (or ref (:ref meta))]
+    (release-ref! c ref)
+    (when lens
+      (reconcile-into backend lens c [] false))
+    (when m
+      (swap! m assoc :ref nil :nodes nil))
+    (if (instance? ComponentFn c)
+      (dispose-component c)
+      ((:dispose! backend) c))))
+
 (defn- retire-item!
   "Dispose an owned previous item: release its ref handle, drop the
    reconciler bookkeeping (`:ref`, and `:nodes` — the retained previous
@@ -624,11 +663,7 @@
    merely leaving the child list."
   [backend {:keys [c ref owned]}]
   (when owned
-    (bump! :disposals)
-    (release-ref! c ref)
-    (when-some [m (:dsl/meta c)]
-      (swap! m assoc :ref nil :nodes nil))
-    ((:dispose! backend) c)))
+    (dispose-owned! backend c ref)))
 
 (defn- stamp!
   "Mark a freshly-constructed component as DSL-owned. The stamp is an ATOM
@@ -776,8 +811,16 @@
           (do (retire-item! backend prev)
               {:item (construct-item backend d) :retire nil})))
       ::fncomp
-      (let [w (:c prev)]
+      (let [w (:c prev)
+            f-atom (:f w)]
         (bump! :reuses)
+        ;; Alias wrappers resolve their registered fn at call time and are
+        ;; matched by alias keyword, so their fresh head is not a body swap.
+        (when (and (nil? (:alias d))
+                   (not (identical? @f-atom (:f d))))
+          (reset! f-atom (:f d))
+          (when-some [rx @(:rx w)]
+            (r/invalidate! rx)))
         (reset! (:props w) (:props d))
         (reset! (:ctree w) (:ctree d))
         (fill-ref! w)
@@ -933,7 +976,7 @@
               (sequential? comps) comps
               :else [comps])
           :when (owned? c)]
-    ((:dispose! backend) c)))
+    (dispose-owned! backend c nil)))
 
 (defn compute
   "A derived reactive ref over DEPS (tui.md §3.3): kmet.reakt.core/derive
