@@ -39,9 +39,9 @@
     :else form))
 
 (defn- component-cache-atom
-  "The render cache field: :cache-atom (current) or legacy :cache (Text/Box)."
+  "The render cache field: :cache-atom."
   [component]
-  (or (:cache-atom component) (:cache component)))
+  (:cache-atom component))
 
 (defn- tracker-key
   "The component's stable watch key, allocated once in its cache atom's
@@ -133,7 +133,7 @@
    stray unregister! or a dispose can drop the registry entry while the cache
    survives: such a cache misses, the body re-runs, and weak/register!
    reinstates the entry and its watches.
-   Requires COMPONENT to have a :cache-atom (or legacy :cache) field.
+   Requires COMPONENT to have a :cache-atom field.
    A body that invalidates itself mid-run (a render fn calling :invalidate,
    or writing a ref it read) is not cached — the next render re-runs it with
    the fresh state.

@@ -34,7 +34,9 @@
                       (kmet.tk's :tk/… / :ttk/…), and wins over the alias
                       registry
      :text-leaf       (fn [text props] component) — a bare string child
-     :component?      (fn [x] bool) — a foreign spliced component?
+     :component?      (fn [x] bool) — a foreign spliced component? Records
+                      it refuses are rejected loudly at parse (Tk: no
+                      foreign widgets; TUI/IComponent records: accepted)
      :entry-component (fn [entry] component) — stack-entry payload, or nil
      :dispose!        (fn [component]) — release one constructed component
      :render-items    (fn [items ctx]) — render a ComponentFn's child items
@@ -355,7 +357,13 @@
                      "function component")
                 {:head tag}))))
     (record? node)
-    {:kind ::record :mkey node :c node :item node :owned false}
+    (if (and (some? (:component? backend))
+             (not ((:component? backend) node)))
+      (throw (ex-info
+              (str "kmet.hikap.core: backend " (:name backend)
+                   " does not accept foreign component records — compose the tree from host tags")
+              {:backend (:name backend) :node node}))
+      {:kind ::record :mkey node :c node :item node :owned false})
     (and (some? (:component? backend)) ((:component? backend) node))
     ;; reified/deftype'd IComponent — same contract as the record splice:
     ;; identity preserved, owned elsewhere, never disposed by the tree
@@ -580,7 +588,7 @@
                       :last-tree (atom no-tree)})))
 
 ;; ═══════════════════════════════════════════════════════════════════════════
-(declare stamped-meta remember-ref! reconcile-into)
+(declare stamped-meta remember-ref! reconcile-into reconcile-parsed!)
 
 ;; ═══════════════════════════════════════════════════════════════════════════
 ;; The diff — one keyed reconcile for wrapper children AND container fill
@@ -697,11 +705,14 @@
   [backend {:keys [kind tag spec props nodes f ctree c item] :as d}]
   (case kind
     ::host
-    (let [comp (stamp! ((:ctor spec) props) tag props (:key d))]
+    (let [lens (:lens spec)
+          desired (when (and lens (seq nodes))
+                    (parse-nodes backend nodes (boolean (:entries? spec))))
+          comp (stamp! ((:ctor spec) props) tag props (:key d))]
       (bump! :constructs)
-      (when (and (:lens spec) (seq nodes))
-        (reconcile-into backend (:lens spec) comp nodes (boolean (:entries? spec))))
-      (when (:lens spec)
+      (when desired
+        (reconcile-parsed! backend lens comp desired))
+      (when lens
         ;; Remember the raw children the reconcile just installed: the next
         ;; pass's =-equal nodes take the unchanged-subtree skip.
         (swap! (:dsl/meta comp) assoc :nodes nodes))
@@ -881,15 +892,20 @@
       (retire-item! backend prev))
     (vec @out)))
 
+(defn- reconcile-parsed!
+  "Reconcile already-parsed DESIRED items into CONTAINER through LENS."
+  [backend lens container desired]
+  (binding [*construct-context* {:parent container}]
+    (let [prev (mapv (fn [raw] (itemize-prev backend raw)) ((:get lens) container))
+          kept (diff-items backend prev desired)]
+      ((:put lens) container kept))))
+
 (defn- reconcile-into
   "Reconcile NODES into CONTAINER through SPEC's lens: read the current
    raw children, diff, install the result back. The one children
    mechanism — used by host containers at every nesting level (tui.md §2.3)."
   [backend lens container nodes stack?]
-  (binding [*construct-context* {:parent container}]
-    (let [prev (mapv (fn [raw] (itemize-prev backend raw)) ((:get lens) container))
-          kept (diff-items backend prev (parse-nodes backend nodes stack?))]
-      ((:put lens) container kept))))
+  (reconcile-parsed! backend lens container (parse-nodes backend nodes stack?)))
 
 (defn- as-roots
   "TREE → sequence of root nodes. An element VECTOR is ONE root; only a

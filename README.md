@@ -14,8 +14,9 @@ standalone reakt reactive engine.
   container is disposed its children are detached through the tag lens, so
   foreign spliced components stay alive and owned descendants are disposed by
   the engine. A full dispose clears refs and retained child/tree state.
-  Backends whose toolkit recursively destroys descendants with a parent (Tk)
-  cannot promise the foreign-child survival guarantee for raw toolkit widgets.
+  A backend whose `:component?` predicate refuses a record rejects it loudly
+  at parse (Tk refuses foreign widget records; TUI accepts spliced
+  IComponent records).
 - **Frame hooks**: hosts register under an owner token with
   `kmet.hikap.component/register-frame-hook!` and unregister on stop; multiple
   hosts can coexist. `schedule-frame!` calls every registered hook.

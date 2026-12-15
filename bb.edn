@@ -6,7 +6,8 @@
                     nss '[kmet.hikap.test-hikap
                           kmet.hikap.test-hikap-alias
                           kmet.hikap.test-hikap-component
-                          kmet.hikap.test-hikap-core]]
+                          kmet.hikap.test-hikap-core
+                          kmet.hikap.test-engine]]
                 (doseq [ns-sym nss] (require ns-sym))
                 (let [{:keys [fail error]} (apply run-tests nss)]
                   (when (pos? (+ fail error))

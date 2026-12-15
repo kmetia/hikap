@@ -352,6 +352,18 @@
 (t/deftest nil-compiles-to-nil
   (t/is (nil? (engine/compile-element backend nil))))
 
+(t/deftest backend-rejecting-foreign-records-throws
+  (let [strict (assoc (ts/make-backend) :component? (constantly false))]
+    (t/is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"does not accept foreign component records"
+                            (engine/compile-element strict (ts/make-comp :x {}))))
+    (engine/reset-counters!)
+    (t/is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"does not accept foreign component records"
+                            (engine/compile-element strict [:box {} (ts/make-comp :x {})])))
+    (t/is (zero? (:constructs (engine/counters)))
+          "child records are validated before the parent constructor runs")))
+
 (t/deftest bare-map-child-throws
   (t/is (thrown? clojure.lang.ExceptionInfo
                  (engine/compile-tree backend [:box {} {:foo 1}]))))
