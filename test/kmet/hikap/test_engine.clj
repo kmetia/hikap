@@ -29,14 +29,23 @@
 
 ;; ─── parse / render basics ─────────────────────────────────────────────────
 
-(t/deftest strings-and-nil-children-render-in-order
-  (let [root (engine/root backend (fn [_] [:box {} "a" nil "b"]))]
-    (t/is (= ["BOX[TEXT:a,TEXT:b]"] (engine/render backend root 40)))))
+(t/deftest child-normalization
+  (let [root (engine/root
+              backend
+              (fn [_]
+                [:box {}
+                 "a" nil "b"
+                 (list "c" "d")
+                 (map (fn [x] [:text {:text x}]) ["e" "f"])]))]
+    (t/is (= ["BOX[TEXT:a,TEXT:b,TEXT:c,TEXT:d,TEXT:e,TEXT:f]"]
+             (engine/render backend root 40)))))
 
 (t/deftest foreign-records-pass-through-and-are-never-disposed
   (let [foreign (ts/make-comp :foreign {:v 1})
         shown (atom true)
         root (engine/root backend (fn [_] [:box {} (when @shown foreign)]))]
+    (t/is (identical? foreign (engine/compile-element backend foreign)))
+    (t/is (identical? foreign (engine/compile-tree backend foreign)))
     (t/is (= ["BOX[COMP::foreign]"] (engine/render backend root 40)))
     (let [box (:c (first @(:kids root)))]
       (t/is (identical? foreign (first @(:children-atom box)))))
@@ -83,7 +92,11 @@
     (let [box1 (:c (first @(:kids root)))]
       (engine/reset-counters!)
       (engine/render backend root 40)
-      (t/is (pos? (:skips (engine/counters))))
+      (t/is (= 1 (:skips (engine/counters))))
+      (t/is (zero? (:reuses (engine/counters))))
+      (t/is (zero? (:constructs (engine/counters))))
+      (t/is (zero? (:disposals (engine/counters))))
+      (t/is (= 1 (:bodies-run (engine/counters))))
       (t/is (identical? box1 (:c (first @(:kids root))))))))
 
 (t/deftest changed-child-keeps-sibling-identity
@@ -307,6 +320,262 @@
   (t/is (= :kmet.hikap.test-engine/test-chip test-chip))
   (t/is (= ["TEXT:chip"]
            (engine/render backend (engine/compile-element backend [test-chip {}]) 40))))
+
+(t/deftest host-pseudo-props-are-stripped
+  (let [r (engine/ref)
+        c (engine/compile-element backend [:text {:key 7 :ref r :text "hi"}])]
+    (t/is (= "TEXT:hi" (engine/render backend c 40)))
+    (t/is (= {:text "hi"} (ts/comp-props c)))
+    (t/is (identical? c @r))))
+
+(t/deftest fn-heads-run-with-props
+  (let [state (atom "live")
+        status (fn [props] [:text {:text (str (:label props) ": " @state)}])
+        c (engine/compile-element backend [status {:label "s"}])]
+    (t/is (= ["TEXT:s: live"] (engine/render backend c 40)))
+    (reset! state "changed")
+    (t/is (= ["TEXT:s: changed"] (engine/render backend c 40)))))
+
+(t/deftest invalid-child-nodes-and-unknown-tags
+  (t/is (thrown? clojure.lang.ExceptionInfo
+                 (engine/compile-tree backend [:box {} :foo])))
+  (t/is (thrown? clojure.lang.ExceptionInfo
+                 (engine/compile-tree backend [:box {} [[:text {:text "a"}]]])))
+  (let [e (try (engine/compile-element backend [:nope "x"]) nil
+               (catch clojure.lang.ExceptionInfo ex ex))]
+    (t/is (some? e))
+    (t/is (re-find #"unknown tag :nope" (ex-message e)))
+    (t/is (re-find #":text" (ex-message e)) "lists known tags")))
+
+(t/deftest materialize-ref-compiles-dynamic-tree
+  (let [r (engine/ref)
+        present? (atom false)
+        c (engine/make-component-fn
+           backend
+           (fn [_]
+             (if (reakt/tracked-deref present?)
+               [:box {} [:text {:ref r :text "x"}]]
+               [:box {} [:text {:text "no"}]])))]
+    (t/is (nil? (engine/materialize-ref! backend c r 40)))
+    (reset! present? true)
+    (t/is (some? (engine/materialize-ref! backend c r 40)))
+    (t/is (some? @r))))
+
+(t/deftest root-untracked-fn-rederives
+  (let [state (atom "v1")
+        r (engine/root backend (fn [_] [:text {:text @state}]))]
+    (t/is (= ["TEXT:v1"] (engine/render backend r 40)))
+    (reset! state "v2")
+    (t/is (= ["TEXT:v2"] (engine/render backend r 40)))))
+
+(t/deftest keyed-prepend-reuses-siblings
+  (let [kids (atom [])
+        k1 (engine/reconcile! backend kids
+                              [:box {}
+                               [:text {:key 1 :text "one"}]
+                               [:text {:key 2 :text "two"}]])
+        box (:c (first k1))
+        [one two] @(:children-atom box)]
+    (engine/reconcile! backend kids
+                       [:box {}
+                        [:text {:key 0 :text "zero"}]
+                        [:text {:key 1 :text "one"}]
+                        [:text {:key 2 :text "two"}]])
+    (let [[_ one2 two2] @(:children-atom box)]
+      (t/is (identical? one one2))
+      (t/is (identical? two two2)))))
+
+(t/deftest unkeyed-siblings-reuse-in-order
+  (let [refs (mapv (fn [_] (engine/ref)) (range 4))
+        kids (atom [])
+        k1 (engine/reconcile!
+            backend kids
+            [:box {}
+             (map-indexed (fn [i _]
+                            [:text {:ref (refs i) :text (str "r" i)}])
+                          (range 4))])
+        _box (:c (first k1))
+        live (mapv deref refs)]
+    (engine/reset-counters!)
+    (engine/reconcile! backend kids
+                       [:box {}
+                        (map-indexed (fn [i _]
+                                       [:text {:ref (refs i) :text (str "r" i)}])
+                                     (range 4))])
+    (t/is (zero? (:constructs (engine/counters))))
+    (t/is (zero? (:disposals (engine/counters))))
+    (engine/reconcile! backend kids
+                       [:box {}
+                        (map-indexed (fn [i _]
+                                       [:text {:ref (refs i) :text (str "r" i)}])
+                                     (range 2))])
+    (t/is (identical? (nth live 0) (deref (refs 0))))
+    (t/is (identical? (nth live 1) (deref (refs 1))))
+    (t/is (nil? (deref (refs 2))))
+    (t/is (nil? (deref (refs 3))))))
+
+(t/deftest metadata-keys-reuse-and-detect-duplicates
+  (let [refs {0 (engine/ref) 1 (engine/ref)}
+        ids (atom [1])
+        root (engine/root
+              backend
+              (fn [_]
+                [:box {}
+                 (map (fn [id]
+                        (with-meta [:text {:ref (refs id) :text (str "m" id)}]
+                          {:key id}))
+                      @ids)]))]
+    (engine/render backend root 40)
+    (let [one (deref (refs 1))]
+      (reset! ids [0 1])
+      (engine/render backend root 40)
+      (t/is (identical? one (deref (refs 1))))
+      (t/is (some? (deref (refs 0)))))
+    (t/is (thrown? clojure.lang.ExceptionInfo
+                   (engine/compile-tree
+                    backend
+                    [:box {}
+                     (with-meta [:text {:text "1"}] {:key :a})
+                     (with-meta [:text {:text "2"}] {:key :a})])))))
+
+(t/deftest metadata-key-change-defeats-skip
+  (let [k (atom 0)
+        root (engine/root backend
+                          (fn [_] (with-meta [:text {:text "same"}] {:key @k})))]
+    (engine/render backend root 40)
+    (let [c1 (:c (first @(:kids root)))]
+      (swap! k inc)
+      (engine/render backend root 40)
+      (t/is (not (identical? c1 (:c (first @(:kids root))))))
+      (t/is (ts/disposed? c1)))))
+
+(t/deftest metadata-keyed-fn-reorder-keeps-instances
+  (let [inits (atom [])
+        kid (fn [{:keys [id]}]
+              (with-let [_ (swap! inits conj id)]
+                [:text {:text (str "k" (name id))}]))
+        ids (atom [:b :a])
+        root (engine/root
+              backend
+              (fn [_]
+                (map (fn [id] (with-meta [kid {:id id}] {:key id})) @ids)))]
+    (engine/render backend root 40)
+    (t/is (= #{:a :b} (set @inits)))
+    (swap! ids (fn [v] (vec (reverse v))))
+    (engine/render backend root 40)
+    (t/is (= 2 (count @inits)))))
+
+(t/deftest ref-handles-swapped-between-elements
+  (let [r1 (engine/ref)
+        r2 (engine/ref)
+        swapped (atom false)
+        root (engine/root
+              backend
+              (fn [_]
+                (let [s @swapped]
+                  [:box {}
+                   [:text {:key :a :ref (if s r2 r1) :text "A"}]
+                   [:text {:key :b :ref (if s r1 r2) :text "B"}]])))]
+    (engine/render backend root 40)
+    (let [a1 @r1
+          b1 @r2]
+      (t/is (and (some? a1) (some? b1)))
+      (reset! swapped true)
+      (engine/render backend root 40)
+      (t/is (identical? @r1 b1))
+      (t/is (identical? @r2 a1)))))
+
+(t/deftest replaced-ref-handles-clear-old-and-new-survives
+  (let [r1 (engine/ref)
+        r2 (engine/ref)
+        n (atom 0)
+        root (engine/root backend
+                          (fn [_] [:text {:ref (if (even? @n) r1 r2) :text "x"}]))]
+    (engine/render backend root 40)
+    (t/is (some? @r1))
+    (t/is (nil? @r2))
+    (reset! n 1)
+    (engine/render backend root 40)
+    (t/is (nil? @r1))
+    (t/is (some? @r2))
+    (engine/render backend root 40)
+    (t/is (some? @r2))))
+
+(t/deftest skipped-subtree-still-updates-tracked-fn-child
+  (let [s (atom "a")
+        kid (fn [_] [:text {:text (reakt/tracked-deref s)}])
+        root (engine/root backend (fn [_] [kid {}]))]
+    (t/is (= [["TEXT:a"]] (engine/render backend root 40)))
+    (engine/reset-counters!)
+    (reset! s "b")
+    (t/is (= [["TEXT:b"]] (engine/render backend root 40)))
+    (t/is (= 1 (:skips (engine/counters))))))
+
+(t/deftest string-children-survive-and-update
+  (let [txt (atom "hello")
+        root (engine/root
+              backend
+              (fn [_]
+                [:box {}
+                 "static"
+                 (when-some [t @txt] [:text {:text t}])
+                 (str "count-" (count @txt))]))]
+    (t/is (= ["BOX[TEXT:static,TEXT:hello,TEXT:count-5]"]
+             (engine/render backend root 40)))
+    (reset! txt "hi!")
+    (t/is (= ["BOX[TEXT:static,TEXT:hi!,TEXT:count-3]"]
+             (engine/render backend root 40)))))
+
+(t/deftest keyed-kind-switch-remounts
+  (let [sw (atom false)
+        disposed (atom false)
+        myfn (fn [_]
+               (with-let [] (finally (reset! disposed true)))
+               [:text {:text "FN"}])
+        root (engine/root backend
+                          (fn [_]
+                            (if @sw
+                              [:text {:key :k :text "BOX"}]
+                              [myfn {:key :k}])))]
+    (t/is (= [["TEXT:FN"]] (engine/render backend root 40)))
+    (reset! sw true)
+    (t/is (= ["TEXT:BOX"] (engine/render backend root 40)))
+    (t/is @disposed)
+    (reset! sw false)
+    (t/is (= [["TEXT:FN"]] (engine/render backend root 40)))))
+
+(t/deftest keyed-fn-instances-keep-separate-with-let-state
+  (let [root (engine/root
+              backend
+              (fn [_]
+                (list
+                 [(fn [{:keys [n]}]
+                    (with-let [hits (atom 0)]
+                      (swap! hits inc)
+                      [:text {:text (str n "=" @hits)}]))
+                  {:key :a :n "a"}]
+                 [(fn [{:keys [n]}]
+                    (with-let [hits (atom 0)]
+                      (swap! hits inc)
+                      [:text {:text (str n "=" @hits)}]))
+                  {:key :b :n "b"}])))]
+    (engine/render backend root 20)
+    (engine/render backend root 20)
+    (t/is (= [["TEXT:a=3"] ["TEXT:b=3"]]
+             (engine/render backend root 20)))))
+
+(t/deftest mid-run-invalidation-converges-with-with-let
+  (let [log (atom [])
+        src (atom 0)
+        root (engine/root
+              backend
+              (fn [_]
+                (with-let [_ (swap! log conj :init)]
+                  (reakt/tracked-deref src)
+                  (when (zero? @src) (reset! src 1))
+                  [:text {:text "x"}])))]
+    (t/is (= ["TEXT:x"] (engine/render backend root 20)))
+    (t/is (= [:init] @log))))
 
 ;; ─── compute ───────────────────────────────────────────────────────────────
 

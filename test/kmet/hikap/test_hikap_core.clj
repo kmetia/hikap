@@ -81,7 +81,9 @@
 
 (t/deftest ref-primary-slot-throws
   (t/is (thrown? clojure.lang.ExceptionInfo
-                 (engine/compile-element backend [:text (engine/ref)]))))
+                 (engine/compile-element backend [:text (engine/ref)])))
+  (t/is (thrown? Exception
+                 (engine/compile-tree backend [:box {} (engine/ref)]))))
 
 (t/deftest bare-ref-alias-throws
   ;; an invalid alias is rejected before ref semantics matter
