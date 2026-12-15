@@ -390,7 +390,7 @@
     :else (throw
            (ex-info (str "kmet.hikap.core: cannot compile tree node "
                          (pr-str node)
-                         " — for function roots use hiccup/root")
+                         " — for function roots use kmet.hikap.core/root")
                     {:node node}))))
 
 (defn- flatten-nodes
@@ -742,115 +742,128 @@
     {:kind kind :mkey (:mkey d) :key (:key d) :ref (:ref d)
      :c c :item item :owned false}))
 
-(defn- reuse-or-build
-  "Matched pair → [kept-item retired-prev?]. Display leaves rebuild when
-   their props changed (identity-free; the equal-props fast path keeps
-   unchanged frames free); everything else keeps the previous instance.
-   A tag with an :apply spec gets the third path: props changed, but the
-   live instance can express them — patch in place and keep it (state and
-   focus survive), falling back to rebuild when :apply declines."
+(defn- reused-item
+  "Diff result keeping component C for desired item D."
+  [d c]
+  {:item {:kind (:kind d) :mkey (:mkey d) :key (:key d)
+          :ref (:ref d) :c c :item c :owned true}
+   :retire nil})
+
+(defn- fill-item-ref!
+  "Attach D's ref handle to C, releasing the element's previous handle when
+   the element changed refs (or dropped it)."
+  [d c]
+  (let [prev-ref (:ref (stamped-meta c))
+        new-ref (:ref d)]
+    (when-not (identical? prev-ref new-ref)
+      (release-ref! c prev-ref)
+      (remember-ref! c new-ref))
+    (when-some [r new-ref]
+      (-fill-ref! r c))))
+
+(defn- reconcile-host-children!
+  "Keep container C and reconcile its children in place unless D's nodes are
+   =-equal to the previous pass's."
+  [backend d c prev-meta]
+  (let [nodes (:nodes d)
+        spec (:spec d)]
+    (bump! :reuses)
+    (if (unchanged-tree? nodes (:nodes prev-meta))
+      (bump! :skips)
+      (do
+        (reconcile-into backend (:lens spec) c nodes (boolean (:entries? spec)))
+        (swap! (:dsl/meta c) assoc :nodes nodes)))))
+
+(defn- apply-host-props!
+  "Patch container C's live props through D's :apply spec when they changed."
+  [d c prev-meta props-same?]
+  (let [apply-fn (:apply (:spec d))
+        props (:props d)]
+    (when (and apply-fn (not props-same?)
+               (apply-fn c (:props prev-meta) props))
+      (bump! :applies)
+      (swap! (:dsl/meta c) assoc :props props))))
+
+(defn- reuse-host
+  "Keep a matched host element: containers reconcile children in place;
+   leaves keep or patch their props, or rebuild when :apply declines."
   [backend d prev]
-  (letfn [(keep [c]
-            {:item {:kind (:kind d) :mkey (:mkey d) :key (:key d)
-                    :ref (:ref d) :c c :item c :owned true}
-             :retire nil})
-          (fill-ref! [c]
-            ;; The element's PREVIOUS handle is stale once the element
-            ;; declares a different one (or none): release it — guarded, it
-            ;; may already point at another element. The stamp remembers the
-            ;; handle the element currently owns so removal can release it
-            ;; later (retire-item!).
-            (let [prev-ref (:ref (stamped-meta c))
-                  new-ref (:ref d)]
-              (when-not (identical? prev-ref new-ref)
-                (release-ref! c prev-ref)
-                (remember-ref! c new-ref))
-              (when-some [r new-ref]
-                (-fill-ref! r c))))]
-    (case (:kind d)
-      ::host
-      (let [container? (some? (:lens (:spec d)))
-            apply-fn (:apply (:spec d))
-            prev-meta (stamped-meta (:c prev))
-            prev-props (:props prev-meta)
-            props-same? (= (:props d) prev-props)]
-        (cond
-          ;; Containers always keep their instance and reconcile their
-          ;; children in place; their structural props patch through :apply
-          ;; when the tag declares one (§4's props/state migration —
-          ;; padding, gap), staying as constructed otherwise. A container
-          ;; must never take the rebuild branch: a fresh construct starts
-          ;; with an empty child pool, so the whole subtree (and all
-          ;; descendant state) would be lost. =-equal children take the
-          ;; unchanged-subtree skip instead of re-parsing/re-diffing them;
-          ;; a changed prop still applies below.
-          container?
-          (let [c (:c prev)
-                nodes (:nodes d)]
-            (bump! :reuses)
-            (if (unchanged-tree? nodes (:nodes prev-meta))
-              (bump! :skips)
-              (do (reconcile-into backend (:lens (:spec d)) c nodes
-                                  (boolean (:entries? (:spec d))))
-                  (swap! (:dsl/meta c) assoc :nodes nodes)))
-            (when (and apply-fn (not props-same?)
-                       (apply-fn c prev-props (:props d)))
-              (bump! :applies)
-              (swap! (:dsl/meta c) assoc :props (:props d)))
-            (fill-ref! c)
-            (keep c))
+  (let [c (:c prev)
+        prev-meta (stamped-meta c)
+        prev-props (:props prev-meta)
+        new-props (:props d)
+        props-same? (= new-props prev-props)
+        apply-fn (:apply (:spec d))]
+    (if (some? (:lens (:spec d)))
+      (do
+        (reconcile-host-children! backend d c prev-meta)
+        (apply-host-props! d c prev-meta props-same?)
+        (fill-item-ref! d c)
+        (reused-item d c))
+      (cond
+        props-same?
+        (do
+          (bump! :reuses)
+          (fill-item-ref! d c)
+          (reused-item d c))
 
-          props-same?
-          (do (bump! :reuses)
-              (fill-ref! (:c prev))
-              (keep (:c prev)))
+        ;; changed props on a patchable tag: patch and keep the live instance
+        ;; (state and focus survive), remembering the new props as next base.
+        (and apply-fn (apply-fn c prev-props new-props))
+        (do
+          (bump! :applies)
+          (swap! (:dsl/meta c) assoc :props new-props)
+          (fill-item-ref! d c)
+          (reused-item d c))
 
-          ;; changed props on a patchable tag: patch the live instance and
-          ;; keep it. The stamp's :props is the next pass's comparison
-          ;; base, so the patched instance must remember the new props.
-          (and apply-fn (apply-fn (:c prev) prev-props (:props d)))
-          (do (bump! :applies)
-              (swap! (:dsl/meta (:c prev)) assoc :props (:props d))
-              (fill-ref! (:c prev))
-              (keep (:c prev)))
+        ;; leaf with changed props: rebuild. Retire FIRST — the old stamp
+        ;; holds the same ref handle the fresh construct is about to fill.
+        :else
+        (do
+          (retire-item! backend prev)
+          {:item (construct-item backend d) :retire nil})))))
 
-          ;; leaf with different props: rebuild. Retire FIRST — the old
-          ;; instance's stamp holds the same ref handle the fresh construct
-          ;; is about to fill; retiring afterwards would wipe it. Returns
-          ;; the full new item map (no retire left for the caller).
-          :else
-          (do (retire-item! backend prev)
-              {:item (construct-item backend d) :retire nil})))
-      ::fncomp
-      (let [w (:c prev)
-            f-atom (:f w)]
-        (bump! :reuses)
-        ;; Alias wrappers resolve their registered fn at call time and are
-        ;; matched by alias keyword, so their fresh head is not a body swap.
-        (when (and (nil? (:alias d))
-                   (not (identical? @f-atom (:f d))))
-          (reset! f-atom (:f d))
-          (when-some [rx @(:rx w)]
-            (r/invalidate! rx)))
-        (reset! (:props w) (:props d))
-        (reset! (:ctree w) (:ctree d))
-        (fill-ref! w)
-        (keep w))
-      ;; ::string — a display leaf like a host leaf: rebuild when the text
-      ;; changed (the parsed item has no :c; falling through to the
-      ;; passthrough below would install a nil child), keep otherwise
-      ::string
-      (let [prev-props (:props (stamped-meta (:c prev)))]
-        (if (= (:props d) prev-props)
-          (do (bump! :reuses)
-              (keep (:c prev)))
-          (do (retire-item! backend prev)
-              {:item (construct-item backend d) :retire nil})))
-      ;; ::record / ::entry — passthrough, take the DESIRED payload (the
-      ;; bucket matched structically; the tree's own object is canonical)
-      {:item {:kind (:kind d) :mkey (:mkey d) :key (:key d) :ref (:ref d)
-              :c (:c d) :item (:item d) :owned false}
-       :retire nil})))
+(defn- reuse-fncomp
+  "Keep a matched fn-component wrapper, swapping the body fn when needed.
+   Alias wrappers resolve their fn at call time, so only non-alias heads
+   trigger a body swap/invalidation."
+  [d prev]
+  (let [w (:c prev)
+        f-atom (:f w)]
+    (bump! :reuses)
+    (when (and (nil? (:alias d))
+               (not (identical? @f-atom (:f d))))
+      (reset! f-atom (:f d))
+      (when-some [rx @(:rx w)]
+        (r/invalidate! rx)))
+    (reset! (:props w) (:props d))
+    (reset! (:ctree w) (:ctree d))
+    (fill-item-ref! d w)
+    (reused-item d w)))
+
+(defn- reuse-string
+  "Keep a matched string leaf when its props are unchanged, else rebuild."
+  [backend d prev]
+  (if (= (:props d) (:props (stamped-meta (:c prev))))
+    (do
+      (bump! :reuses)
+      (reused-item d (:c prev)))
+    (do
+      (retire-item! backend prev)
+      {:item (construct-item backend d) :retire nil})))
+
+(defn- reuse-or-build
+  "Keep a matched PREV for desired D — reconciling host containers, patching
+   or rebuilding leaves, reusing fn-component wrappers — or rebuild."
+  [backend d prev]
+  (case (:kind d)
+    ::host (reuse-host backend d prev)
+    ::fncomp (reuse-fncomp d prev)
+    ::string (reuse-string backend d prev)
+    ;; ::record / ::entry pass through; the desired tree object is canonical.
+    {:item {:kind (:kind d) :mkey (:mkey d) :key (:key d) :ref (:ref d)
+            :c (:c d) :item (:item d) :owned false}
+     :retire nil}))
 
 (defn- split-bucket
   "Pop the oldest previous item off MKEY's bucket (order-stable matching

@@ -348,8 +348,10 @@ that own all toolkit widgets (Tk) return false and reject foreign splices.
     bb test
     jolt test
 
-The JVM suite uses `clojure -M:test`; the `:test` alias points at the sibling
-`../reakt` checkout.
+For the JVM, start `clojure -M:test` (the `:test` alias adds `test/` and
+points `kmet/reakt` at the sibling `../reakt` checkout), then require the
+test namespaces and run `clojure.test/run-tests` in the REPL. There is no
+separate JVM task runner equivalent to the `bb`/`jolt` tasks.
 
 ## License
 

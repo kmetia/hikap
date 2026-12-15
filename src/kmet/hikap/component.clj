@@ -114,172 +114,121 @@
   [rx-refs]
   (reduce-kv (fn [m ref v] (assoc m (reakt/-cell ref) [ref v])) {} rx-refs))
 
+(defn- watch-handler
+  "Atom watch callback for WATCH-KEY: invalidates the live component on a
+   real value change."
+  [watch-key]
+  (fn [_ _ old new]
+    (when-not (or (identical? old new) (= old new))
+      (when-let [c (weak/subject watch-key)]
+        (invalidate-cache c)))))
+
+(defn- cache-hit?
+  "True when CACHE still answers WIDTH for COMPONENT: current shape, matching
+   width, settled reaction entries and an owned registry entry."
+  [cache width component]
+  (and cache
+       (contains? cache :atoms)
+       (= (:width cache) width)
+       (reduce-kv rx-unchanged? true (:rx cache))
+       (tracked? component)))
+
+(defn- register-payload!
+  "Install the weak-registry entry and watched payload for WATCH-KEY."
+  [watch-key component watched]
+  (weak/register! watch-key component {:watched watched}
+                  (fn [k {:keys [watched]}]
+                    (unwatch-all! k watched))))
+
+(defn- tracked-read-hook
+  "The per-pass *on-tracked-read* hook: install plain watches at the read and
+   collect every dependency the pass touched."
+  [watch-key handler seen]
+  (fn [ref kind]
+    (when-not (contains? @seen ref)
+      ;; Reactions are verified on hit by rx-unchanged?; a watch installed
+      ;; before their derive would invalidate this pass.
+      (when (= :plain kind)
+        (reakt/watch-ref ref watch-key handler))
+      (vswap! seen conj ref))))
+
+(defn- commit-cache!
+  "Commit RESULT only if TOKEN is still parked in CACHE-ATOM (nothing
+   invalidated this pass)."
+  [cache-atom token width atoms rx-refs result]
+  (swap! cache-atom
+         (fn [cur]
+           (if (identical? cur token)
+             {:width width
+              :atoms atoms
+              :rx (cell-keyed-rx rx-refs)
+              :result result}
+             cur))))
+
+(defn- finish-pass!
+  "Register the pass's dependencies, swap watches, commit the cache entry and
+   return RESULT."
+  [component cache-atom watch-key prev-watched handler seen atoms rx token
+   width render-fn]
+  (let [result (render-fn)
+        atom-vals @atoms
+        rx-refs @rx
+        watched @seen]
+    (register-payload! watch-key component watched)
+    (doseq [r (keys rx-refs)]
+      (reakt/watch-ref r watch-key handler))
+    (doseq [r prev-watched]
+      (when-not (contains? watched r)
+        (reakt/unwatch-ref r watch-key)))
+    (commit-cache! cache-atom token width atom-vals rx-refs result)
+    result))
+
+(defn- run-track-pass
+  "Run one cache-miss pass for COMPONENT at WIDTH."
+  [component width render-fn cache-atom watch-key]
+  (let [prev-watched (or (:watched (weak/payload watch-key)) #{})
+        handler (watch-handler watch-key)
+        token {::rendering true}
+        seen (volatile! #{})
+        atoms (atom {})
+        rx (atom {})
+        completed? (volatile! false)]
+    (register-payload! watch-key component prev-watched)
+    (binding [reakt/*tracking-scope* [atoms rx]
+              reakt/*on-tracked-read* (tracked-read-hook watch-key handler seen)]
+      (try
+        (reset! cache-atom token)
+        (let [result (finish-pass! component cache-atom watch-key prev-watched
+                                   handler seen atoms rx token width render-fn)]
+          (vreset! completed? true)
+          result)
+        (finally
+          (when-not @completed?
+            (unwatch-all! watch-key (into prev-watched @seen))
+            (when (identical? component (weak/subject watch-key))
+              (weak/unregister! watch-key))
+            (reset! cache-atom nil)))))))
+
 (defn track-render
-  "Runtime implementation of track!. Runs RENDER-FN within a tracking scope
-   and caches the result under WIDTH. A cache hit is trusted on PRESENCE, not
-   re-verified: every tracked plain read installed its own watch AT THE READ
-   (kmet.reakt.core's *on-tracked-read*), that watch invalidates on an actual
-   value change (equal-value resets are no-ops), and the commit is atomic
-   through the in-flight token — so a non-nil cache the component still owns
-   can only describe the values it recorded. The `:atoms` map is the ref set
-   in that state (write-only; never re-derefed on a hit).
-   Two things still verify on a hit, both because presence cannot prove
-   them. Reactions (rx-unchanged?) read their cell's cached value — never the
-   reaction's own deref, which would settle the batch queue on every hit —
-   because an input write marks a reaction :dirty without notifying its
-   subscribers; a reaction's watch is also installed after the body, since a
-   reaction's own derive fires its watchers (rx-unchanged?'s state test
-   catches one that went dirty mid-body). Ownership (tracked?) because a
-   stray unregister! or a dispose can drop the registry entry while the cache
-   survives: such a cache misses, the body re-runs, and weak/register!
-   reinstates the entry and its watches.
-   Requires COMPONENT to have a :cache-atom field.
-   A body that invalidates itself mid-run (a render fn calling :invalidate,
-   or writing a ref it read) is not cached — the next render re-runs it with
-   the fresh state.
-   A body that throws leaves no watches, no registry entry and no cache: the
-   refs it read are unwatched (the union of this pass's reads and the
-   previous pass's payload), because an unreachable watch fires forever.
-   Atom handlers capture the component's watch KEY only and find the
-   component through the weak registry, so a watch never roots a component;
-   a collected component's watches are removed by the next sweep
-   (kmet.reakt.weak). A reaction entry is
-   [REACTION value]: the entry pins the reaction, so the cache can never
-   keep validating a reaction the GC already collected."
+  "Runtime implementation of track!. Runs RENDER-FN in a tracking scope and
+   caches its result under WIDTH.
+
+   A hit trusts the atom set on presence: every plain read installed its
+   watch at the read (equal-value resets are no-ops) and the commit is
+   atomic through an in-flight token. Reactive entries still verify their
+   cells on hit (a dirty reaction does not notify subscribers), and the
+   component must still own its weak-registry entry. A body that
+   invalidates itself is not cached; a throwing body leaves no watches, no
+   registry entry and no cache. Atom watches hold only the component's
+   watch key, so they never root the component; the sweep removes watches
+   of collected components. Requires COMPONENT to have a :cache-atom field."
   [component width render-fn]
   (let [cache-atom (component-cache-atom component)
         cache @cache-atom]
-    (if (and cache
-             ;; New-shape caches only: a cache written before this shape
-             ;; existed (an nREPL session reloading this namespace) has
-             ;; neither half. Rebuild it once instead.
-             (contains? cache :atoms)
-             (= (:width cache) width)
-             ;; The atom half is trusted on presence, not re-verified: every
-             ;; read installed its own watch at the read, so a cache that
-             ;; exists describes the values it recorded. `:atoms` records
-             ;; what was read and is never re-derefed — do not add a value
-             ;; check here (tui.md §3.2; history in perf.md §23). Teardown does
-             ;; not read it either: the registry payload's :watched names the
-             ;; refs to unwatch.
-             (reduce-kv rx-unchanged? true (:rx cache))
-             ;; Reactions still verify, above: an input write marks a
-             ;; reaction :dirty without notifying its subscribers.
-             ;;
-             ;; Ownership: a cache is evidence only while the component still
-             ;; owns its registry entry. A stray unregister! or a dispose
-             ;; dropped it, so this misses, the body re-runs and
-             ;; weak/register! reinstates the entry and its watches.
-             (tracked? component))
+    (if (cache-hit? cache width component)
       (:result cache)
-      (let [atoms (atom {})
-            rx (atom {})
-            watch-key (tracker-key component)
-            ;; The previous pass's payload, snapshotted BEFORE the
-            ;; pre-registration below overwrites it: it is the branch-switch
-            ;; diff's "before" set and, with @seen, what a failed pass must
-            ;; unwatch.
-            prev-watched (or (:watched (weak/payload watch-key)) #{})
-            ;; KEY only — the atom watch must not root the component.
-            handler (let [k watch-key]
-                      (fn [_ _ old new]
-                        ;; equal-value resets are no-ops: identical? fast
-                        ;; path, structural = for persistent copies
-                        (when-not (or (identical? old new)
-                                      (= old new))
-                          (when-let [c (weak/subject k)]
-                            (invalidate-cache c)))))
-            ;; The in-flight token, parked in the cache atom for the body's
-            ;; duration. It is what makes the commit atomic: no other writer
-            ;; can produce this object, so `cur` is still the token exactly
-            ;; when nothing invalidated the pass.
-            token {::rendering true}
-            ;; Refs this pass read (a set: a re-read adds nothing). The
-            ;; payload's :watched and the branch-switch diff's "after" set.
-            ;; Single-threaded (a body runs on the render thread), so a
-            ;; volatile is enough and it never touches a frame.
-            seen (volatile! #{})
-            ;; Set when the body and the cache write both finish: a throw
-            ;; anywhere in between must leave no state behind (see finally).
-            completed? (volatile! false)]
-        ;; Register FIRST, and outside the try: a throw here (a shared cache
-        ;; atom, ::weak/subject-conflict) must not leave watches installed
-        ;; under a key remove-track-watches! cannot find, nor let a failure
-        ;; path unregister the other live subject's entry. The payload is the
-        ;; previous pass's watched set, so a dispose racing the body unwatches
-        ;; what is actually installed; it is refreshed after the body.
-        (weak/register! watch-key component {:watched prev-watched}
-                        (fn [k {:keys [watched]}]
-                          (unwatch-all! k watched)))
-        (binding [reakt/*tracking-scope* [atoms rx]
-                  reakt/*on-tracked-read*
-                  (fn [ref kind]
-                    (when-not (contains? @seen ref)
-                      ;; :plain only — a reaction's own derive fires its
-                      ;; watchers, so a watch installed before the read would
-                      ;; invalidate this very pass. rx-unchanged? carries the
-                      ;; reaction half: a dirty reaction always misses.
-                      (when (= :plain kind)
-                        (reakt/watch-ref ref watch-key handler))
-                      (vswap! seen conj ref)))]
-          (try
-            ;; Park the token as the first form in the protected region: from
-            ;; here on any invalidation destroys it, and the commit below
-            ;; keeps the nil instead of writing a stale cache.
-            (reset! cache-atom token)
-            (let [result (render-fn)
-                  atom-vals @atoms
-                  rx-refs @rx
-                  ;; Everything the body tracked, reactions included:
-                  ;; :watched is what teardown and the sweep must unwatch
-                  ;; later. (The cache splits the same refs: :atoms plain
-                  ;; keyed by ref, :rx reactions keyed by their state cell.)
-                  watched @seen]
-              (weak/register! watch-key component {:watched watched}
-                              (fn [k {:keys [watched]}]
-                                (unwatch-all! k watched)))
-              ;; Reaction watches stay a post-body job (see the hook above):
-              ;; by now a re-derived reaction is :idle and its value is what
-              ;; rx-unchanged? compares against.
-              (doseq [r (keys rx-refs)]
-                (reakt/watch-ref r watch-key handler))
-              ;; A previous pass's refs this pass no longer reads (branch
-              ;; switch) lose their watches here — otherwise they fire
-              ;; invalidate-cache forever on writes nobody consumes.
-              (doseq [r prev-watched]
-                (when-not (contains? watched r)
-                  (reakt/unwatch-ref r watch-key)))
-              ;; Commit through the token: nothing invalidated the pass iff
-              ;; `cur` is still the object we parked (swap!'s CAS retries if
-              ;; a concurrent invalidate replaced it, and the invalidate's
-              ;; own nil wins either way). A render fn calling :invalidate
-              ;; mid-body also lands here: its reset! destroyed the token.
-              (swap! cache-atom
-                     (fn [cur]
-                       (if (identical? cur token)
-                         {:width width
-                          :atoms atom-vals
-                          :rx (cell-keyed-rx rx-refs)
-                          :result result}
-                         cur)))
-              (vreset! completed? true)
-              result)
-            (finally
-              ;; A failed pass leaves nothing behind: the refs it read are
-              ;; watched from the read, so unwatching only the entry's
-              ;; payload would strand every ref read before the throw (the
-              ;; watches fire forever, unreachable). The union is every ref
-              ;; this pass could have touched, old and new. The identity
-              ;; guard keeps a subject-conflict (a shared cache atom) from
-              ;; deleting the other live subject's entry.
-              (when-not @completed?
-                (unwatch-all! watch-key (into prev-watched @seen))
-                (when (identical? component (weak/subject watch-key))
-                  (weak/unregister! watch-key))
-                  ;; The body only runs after the hit check rejected the
-                  ;; cache, so a throw leaves a REJECTED cache behind; the
-                  ;; next hit must not serve it.
-                (reset! cache-atom nil)))))))))
+      (run-track-pass component width render-fn cache-atom
+                      (tracker-key component)))))
 
 (defmacro track!
   "Reactive cache wrapper for IComponent render methods.
