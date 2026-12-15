@@ -1,5 +1,6 @@
 (ns kmet.hikap.test-hikap-component
   (:require [clojure.test :as t]
+            [kmet.reakt.core :as r]
             [kmet.hikap.component :as c]))
 
 (t/deftest new-store-shape
@@ -176,6 +177,22 @@
     (t/is (= 2 @calls) "track-deps from a helper invalidates the cache")
     (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"outside a track"
                             (c/track-deps @a)))))
+
+(t/deftest tracked-deref-helper-reads-in-track-and-outside-scope
+  (let [comp {:cache-atom (atom nil)}
+        a (atom 1)
+        calls (atom 0)
+        read-a (fn [] (r/tracked-deref a))]
+    (t/is (= 1 (read-a))
+          "outside a tracking scope tracked-deref is a plain deref")
+    (t/is (= 1 (c/track! comp 10 (do (swap! calls inc) (read-a)))))
+    (t/is (= 1 @calls))
+    (t/is (= 1 (c/track! comp 10 (do (swap! calls inc) (read-a)))))
+    (t/is (= 1 @calls) "cache hit does not re-run body")
+    (reset! a 2)
+    (t/is (= 2 (c/track! comp 10 (do (swap! calls inc) (read-a)))))
+    (t/is (= 2 @calls) "helper's explicit tracked read invalidates the cache")
+    (t/is (= 2 (read-a)) "outside scope reads current value without tracking")))
 
 (t/deftest track-render-caches-while-tracked-value-unchanged
   (let [comp {:cache-atom (atom nil)}

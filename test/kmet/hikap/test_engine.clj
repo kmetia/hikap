@@ -594,6 +594,17 @@
       (t/is (= 2 @runs))
       (finally (reakt/dispose! c)))))
 
+(t/deftest compute-helper-tracked-deref-discovers-dep
+  (let [a (atom 1)
+        b (atom 10)
+        read-b (fn [] (reakt/tracked-deref b))
+        c (engine/compute [a] (fn [v] (+ v (read-b))))]
+    (try
+      (t/is (= 11 @c))
+      (reset! b 20)
+      (t/is (= 21 @c) "helper tracked-deref joins discovered deps")
+      (finally (reakt/dispose! c)))))
+
 (t/deftest compute-discovers-tracked-reads-and-disposes-with-store
   (let [s (component/new-store)
         a (atom 1)

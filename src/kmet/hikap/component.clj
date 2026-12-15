@@ -298,7 +298,10 @@
 
    Each read's watch is installed at the read, so a body that writes a ref
    it also reads self-invalidates that pass (and requests a frame): read
-   such atoms through non-tracking helpers instead. tui.md §3.2."
+   such atoms through non-tracking helpers instead. The @ rewrite is
+   lexical: a plain @ read inside a helper fn called from BODY is
+   untracked — use kmet.reakt.core/tracked-deref at the helper's read site
+   (or pass the value in). tui.md §3.2."
   [component width & body]
   `(track-render ~component ~width (fn [] ~@(rewrite-derefs body))))
 
@@ -550,7 +553,9 @@
    cached children, e.g. a message component re-rendering its Box). Call
    with @atom forms — the macro rewrites their derefs and records them like
    any other read. Usable in a helper fn called by a track! body; throws
-   when called outside a tracking scope. Returns nil."
+   when called outside a tracking scope. For helper reads whose value feeds
+   the output, prefer kmet.reakt.core/tracked-deref at the read site.
+   Returns nil."
   [& forms]
   `(do
      (when-not kmet.reakt.core/*tracking-scope*

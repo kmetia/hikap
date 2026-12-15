@@ -225,6 +225,11 @@ write that lands while the body runs invalidates the pass instead of caching
 a value the atom no longer holds. Equal tracked values return the cached
 result untouched. The component must have a `:cache-atom` field.
 
+- **Helper reads:** the `@` rewrite is lexical to the body. A plain `@atom`
+  inside a helper function called by the body is not tracked; read through
+  `kmet.reakt.core/tracked-deref` at the helper's read site, or pass the
+  value in. `tracked-deref` is an ordinary deref outside tracking scopes
+  and also contributes discovered deps inside reactions and `compute`.
 - **`track-deps`** declares dependencies whose values do not otherwise
   appear in the body: `(track-deps @a @b)`. It is a macro, so it works from a
   helper fn called by the body; calling it outside a tracking scope throws.
@@ -256,8 +261,9 @@ result untouched. The component must have a `:cache-atom` field.
 
 Sugar over a reaction whose body reads each listed dep tracked and applies
 `f` to their current values; anything `f` reads through tracked channels joins
-the discovered set automatically. Equal-value recomputation notifies nobody,
-so subscribing is enough to stay live.
+the discovered set automatically, including helper functions that call
+`tracked-deref`. Equal-value recomputation notifies nobody, so subscribing is
+enough to stay live.
 
 - Per-instance computes belong under `with-let` (created once, disposed with
   the instance; created during a render pass inside a component store they
