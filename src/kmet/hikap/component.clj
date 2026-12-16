@@ -13,31 +13,6 @@
   (:require [kmet.reakt.core :as reakt]
             [kmet.reakt.weak :as weak]))
 
-(def ^:private deref-form?
-  "Only the 1-arg (deref x) form — @x reads as (clojure.core/deref x).
-   Multi-arg deref (timeout variants) is left untouched."
-  (fn [f]
-    (and (seq? f)
-         (symbol? (first f))
-         (or (= 'clojure.core/deref (first f))
-             (= 'deref (first f)))
-         (= 2 (count f)))))
-
-(defn- rewrite-derefs
-  "Replace every @atom / (deref atom) form in FORM with a tracked-deref call,
-   so derefs during a track! render are recorded. Quoted forms are skipped
-   (quoted deref symbols are data, not reads)."
-  [form]
-  (cond
-    (or (symbol? form) (not (coll? form))) form
-    (and (seq? form) (= 'quote (first form))) form
-    (deref-form? form) (list 'kmet.reakt.core/tracked-deref (rewrite-derefs (second form)))
-    (seq? form) (apply list (map rewrite-derefs form))
-    (vector? form) (mapv rewrite-derefs form)
-    (map? form) (into (empty form) (map (fn [[k v]] [(rewrite-derefs k) (rewrite-derefs v)]) form))
-    (set? form) (into (empty form) (map rewrite-derefs form))
-    :else form))
-
 (defn- component-cache-atom
   "The render cache field: :cache-atom."
   [component]
@@ -252,7 +227,7 @@
    untracked — use kmet.reakt.core/tracked-deref at the helper's read site
    (or pass the value in). tui.md §3.2."
   [component width & body]
-  `(track-render ~component ~width (fn [] ~@(rewrite-derefs body))))
+  `(track-render ~component ~width (fn [] ~@(reakt/rewrite-derefs body))))
 
 (defn invalidate-cache
   "Invalidate a component's cache. Call from your invalidate method.
@@ -509,5 +484,5 @@
   `(do
      (when-not kmet.reakt.core/*tracking-scope*
        (throw (ex-info "kmet.hikap.component/track-deps called outside a track! render body" {})))
-     ~@(map rewrite-derefs forms)
+     ~@(map reakt/rewrite-derefs forms)
      nil))

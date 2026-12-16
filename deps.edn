@@ -2,7 +2,7 @@
  ;; The standalone hikap project pins reakt; the :test alias uses the sibling
  ;; checkout so the suite runs against local reakt changes.
  :deps {kmet/reakt {:git/url "https://github.com/kmetia/reakt.git"
-                    :git/sha "451304f5bd377393d11fb45b9fb58e69ac3c3010"}}
+                    :git/sha "868718785e77b916b6385cefd59b7efa50b14260"}}
  :aliases
  {:test {:extra-paths ["test"]
          :override-deps {kmet/reakt {:local/root "../reakt"}}}}}
