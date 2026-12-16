@@ -266,9 +266,9 @@ the discovered set automatically, including helper functions that call
 enough to stay live.
 
 - Per-instance computes belong under `with-let` (created once, disposed with
-  the instance; created during a render pass inside a component store they
-  auto-register cleanup). A compute created bare inside a render body leaks a
-  reaction per pass.
+  the instance through the initializer's auto-registered cleanup). Creating a
+  compute directly in a render body throws: it would leak a reaction and
+  cleanup on every pass.
 - Shared computes are defined at top level (`(def ...)` is the registry).
 - Pure alias of one atom (`(compute [a] identity)`) should be the atom
   itself: a reaction buys nothing there and costs more on reads.

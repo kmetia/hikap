@@ -612,7 +612,9 @@
         made (atom nil)]
     (component/with-store s
       (component/begin-pass! s)
-      (reset! made (engine/compute [a] (fn [v] (+ v (reakt/tracked-deref b))))))
+      (reset! made (component/fetch-local
+                    'made
+                    (fn [] (engine/compute [a] (fn [v] (+ v (reakt/tracked-deref b))))))))
     (try
       (t/is (= 11 @@made))
       (reset! b 20)
@@ -620,3 +622,12 @@
       (finally
         (component/destroy-store! s)
         (t/is (= :disposed (:state (reakt/reaction-state @made))))))))
+
+(t/deftest compute-outside-with-let-initializer-throws
+  (let [s (component/new-store)
+        a (atom 1)]
+    (try
+      (component/with-store s
+        (component/begin-pass! s)
+        (t/is (thrown? clojure.lang.ExceptionInfo (engine/compute [a] inc))))
+      (finally (component/destroy-store! s)))))

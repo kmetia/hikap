@@ -289,6 +289,12 @@
    outside one (fetch-local/register-cleanup! throw)."
   nil)
 
+(def ^:dynamic *initializing-local*
+  "True while a with-let binding initializer runs. Compute auto-cleanup is
+   only registered in that phase; creating a compute directly in a render body
+   would add a reaction and cleanup on every pass."
+  false)
+
 (defn new-store
   "A fresh with-let store: holds once-initialized locals and LIFO cleanups.
    :pass-sites tracks which expansion sites ran in the CURRENT render pass,
@@ -325,7 +331,7 @@
   (if (contains? (:locals @*store*) site)
     (do (swap! *store* update :pass-sites conj site)
         (get (:locals @*store*) site))
-    (let [v (init-fn)]
+    (let [v (binding [*initializing-local* true] (init-fn))]
       (swap! *store* (fn [s]
                        (-> s
                            (assoc-in [:locals site] v)

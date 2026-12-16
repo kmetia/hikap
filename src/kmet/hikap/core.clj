@@ -554,7 +554,7 @@
    then the store's cleanups LIFO, leaving nothing registered."
   [this]
   (let [backend (:backend this)
-        {:keys [f props kids rx ctree store last-tree]} this]
+        {:keys [f props kids rx ctree store last-tree last-ctx]} this]
     (when-some [m (:dsl/meta this)]
       (release-ref! this (:ref @m))
       (swap! m assoc :ref nil))
@@ -563,10 +563,12 @@
     (reset! kids [])
     (when-some [r @rx]
       (r/dispose! r))
+    (reset! rx nil)
     (reset! f nil)
-    ;; Release the retained previous tree/children even if something still
-    ;; holds the record (the children are disposed above).
+    ;; Release the retained previous tree/children/context even if something
+    ;; still holds the record (the children are disposed above).
     (reset! last-tree nil)
+    (reset! last-ctx nil)
     (reset! ctree nil)
     (reset! props {})
     (component/destroy-store! store)))
@@ -1009,20 +1011,22 @@
 
 (defn compute
   "A derived reactive ref over DEPS (tui.md §3.3): kmet.reakt.core/derive
-   plus two conveniences — creation counting (--debug :computes) and
-   auto-disposal when created during a component render pass
-   (kmet.hikap.component/*store* bound under with-let): the reaction is
-   disposed with the component, so per-instance computes need no manual
-   cleanup. Top-level shared computes (no enclosing store) live forever,
-   which is the point. Create computes ONCE per instance — one built bare
-   inside a component body leaks a reaction per pass, visible as :computes
-   climbing in the counters. See kmet.reakt.core/derive for the full
-   semantics (dep seeding, =-gated notification, batched re-runs)."
+   plus creation counting (--debug :computes) and auto-disposal when created
+   in a with-let initializer (kmet.hikap.component/*store* bound during the
+   initializer): the reaction is disposed with the component, so per-instance
+   computes need no manual cleanup. Top-level shared computes (no enclosing
+   store) live forever, which is the point. A compute created directly in a
+   render body is rejected: it would leak a reaction and cleanup per pass.
+   See kmet.reakt.core/derive for the full semantics (dep seeding, =-gated
+   notification, batched re-runs)."
   [deps f]
-  ;; Count creations: computes are created ONCE per instance (top-level def
-  ;; or with-let init). A compute built bare inside a component body leaks a
-  ;; reaction per render pass — the counter climbing frame over frame makes
-  ;; that visible.
+  (when (and component/*store*
+             (not component/*initializing-local*))
+    (throw (ex-info
+            (str "kmet.hikap.core/compute: create per-instance computes "
+                 "inside a with-let initializer (or shared computes at top "
+                 "level) — bare in a render body leaks one reaction per pass")
+            {:type ::compute-outside-with-let})))
   (let [_ (bump! :computes)
         rx (r/derive deps f)]
     (when component/*store*

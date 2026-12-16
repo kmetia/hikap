@@ -143,6 +143,15 @@
     (engine/dispose-component r)
     (t/is (ts/disposed? child-comp))))
 
+(t/deftest dispose-component-clears-reaction-and-context
+  (let [r (engine/root backend (fn [_] [:text {:text "x"}]))]
+    (t/is (= ["TEXT:x"] (engine/render-component r 40)))
+    (t/is (some? @(:rx r)))
+    (t/is (= 40 @(:last-ctx r)))
+    (engine/dispose-component r)
+    (t/is (nil? @(:rx r)) "disposed reaction released")
+    (t/is (nil? @(:last-ctx r)) "render context released")))
+
 ;; ── reconciliation identity ──────────────────────────────────────────────────
 
 (t/deftest reconcile-reuses-identical
@@ -294,15 +303,14 @@
     (t/is (= 42 @r))))
 
 (t/deftest compute-auto-disposes-with-store
-  (let [s (kmet.hikap.component/new-store)
-        _calls (atom [])]
+  (let [s (kmet.hikap.component/new-store)]
     (kmet.hikap.component/with-store s
       (kmet.hikap.component/begin-pass! s)
-      (let [r (engine/compute [] (fn [] 99))]
+      (let [r (kmet.hikap.component/fetch-local
+               'r (fn [] (engine/compute [] (fn [] 99))))]
         (t/is (= 99 @r))
-        ;; register cleanup? compute registered cleanup when *store* bound
         (kmet.hikap.component/destroy-store! s)
-        (t/is (true? true))))))
+        (t/is (= :disposed (:state (reakt/reaction-state r))))))))
 
 ;; ── render-component props re-run ────────────────────────────────────────────
 
